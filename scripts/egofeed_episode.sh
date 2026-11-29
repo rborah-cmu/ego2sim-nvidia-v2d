@@ -7,6 +7,7 @@
 # fused_depth/ (Depth Pro 2 scaled to LiDAR)}. The object listed with REST=1 in the env (default: the last one) is the
 # resting anchor for the joint camera refinement; jump repair runs on every object.
 # Chain: FoundationPose per object -> Pi3X camera (scaled to the depth) -> joint camera/object pose graph -> fp_repair
+#   -> settle resting objects on their support (the anchor first, on the table; the others may rest on it)
 #   -> hands (WiLoR + SAM 2 masks + depth) -> clean / object gap fill -> bundle -> loader -> retarget -> merge objects.
 # Env: E2S_DATA (data root), REF_FPS (default 30.0), DEVICE (loader + retarget, default cuda:0), REST (anchor object name).
 # Output: ~/v2d/ego2sim/train/CLIP/{processed/sequence_id=CLIP/robot_name=sharpa_wave, reconstructed_stage}, with a
@@ -60,6 +61,14 @@ for i in "${!names[@]}"; do
     --intrinsics "$KJ" --object-masks $E/masks/${ids[$i]} --hand-masks $E/hand_masks --out $E/fp_${nm}_rep | cut -c1-200
 done
 
+# 2b. settle resting objects (anchor first; the others may rest on the anchor)
+order=(); for i in "${!names[@]}"; do [ "${names[$i]}" = "$REST" ] && order=("$i" "${order[@]}") || order+=("$i"); done
+for i in "${order[@]}"; do
+  nm=${names[$i]}; [ -n "$(ls $E/fp_${nm}_settled 2>/dev/null)" ] && continue
+  sup=""; [ "$nm" != "$REST" ] && sup="--supports $E/fp_${REST}_settled=$(for j in "${!names[@]}"; do [ "${names[$j]}" = "$REST" ] && echo "${meshes[$j]}"; done)"
+  CUDA_VISIBLE_DEVICES= $CV -W ignore $REPO/tools/settle_resting.py --poses $E/fp_${nm}_rep --camera $E/camera_vo.npz --mesh "${meshes[$i]}"     --depth $E/fused_depth --intrinsics "$KJ" --object-masks $E/masks/${ids[$i]} --hand-masks $E/hand_masks --out $E/fp_${nm}_settled $sup | cut -c1-400
+done
+
 # 3. hands
 hand_ids=$(ls $E/hand_masks | tr '\n' ',' | sed 's/,$//')
 objm=$(for id in "${ids[@]}"; do echo -n "$E/masks/$id,"; done | sed 's/,$//')
@@ -67,7 +76,7 @@ objm=$(for id in "${ids[@]}"; do echo -n "$E/masks/$id,"; done | sed 's/,$//')
   --object-masks "$objm" --depth-dir $E/fused_depth --gpu 0 > $E/ego_hands.log 2>&1 || { echo "hands failed"; tail -8 $E/ego_hands.log; exit 1; }
 echo "  $(grep -E 'votes|real aligned|after filling' $E/ego_hands.log | tr '\n' ';' | cut -c1-300)"
 nfr=$(ls $R/clips/$CLIP/frames | wc -l)
-fps_dirs=$(for i in "${!names[@]}"; do echo -n "$E/fp_${names[$i]}_rep=${meshes[$i]},"; done | sed 's/,$//')
+fps_dirs=$(for i in "${!names[@]}"; do echo -n "$E/fp_${names[$i]}_settled=${meshes[$i]},"; done | sed 's/,$//')
 for side in left right; do
   [ -n "$(ls $E/hands/hands_by_side/$side 2>/dev/null)" ] || continue
   [ -d $E/hands/clean/$side ] || $CV ~/v2d/tools/clean_hand_tracks.py $E/camera_vo.npz $E/hands/hands_by_side/$side $E/hands/clean/$side \
@@ -80,7 +89,7 @@ lap "hands: left $(ls $E/hands/objfill/left 2>/dev/null | wc -l), right $(ls $E/
 
 # 4. bundle -> loader -> retarget -> support, one object at a time, then merge into one partition
 excl=$(ls -d $E/masks/* $E/hand_masks/* | tr '\n' ',' | sed 's/,$//')
-objargs=(); for i in "${!names[@]}"; do objargs+=("${assets[$i]}=$E/fp_${names[$i]}_rep=${meshes[$i]}"); done
+objargs=(); for i in "${!names[@]}"; do objargs+=("${assets[$i]}=$E/fp_${names[$i]}_settled=${meshes[$i]}"); done
 LEFT_HAND=$(hand_dir left) RIGHT_HAND=$(hand_dir right) RETARGET_ARGS="--smooth_reference --adaptive_offset" REF_FPS=${REF_FPS:-30.0} \
   TRAJ_SOURCE=video DEPTH_SOURCE=lidar+depthpro2 DEVICE=${DEVICE:-cuda:0} GPU=0 \
   bash $REPO/scripts/ego2sim_episode.sh "$CLIP" "$S" "$E/camera_vo.npz" "$excl" "${objargs[@]}" > $E/episode.log 2>&1
