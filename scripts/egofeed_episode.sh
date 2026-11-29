@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # One EgoFeed take (iPhone wide camera + LiDAR) -> a FlashCHORD-ready multi-object floating-Sharpa reference, video only.
-#   egofeed_episode.sh CLIP GPU NAME=MASK_ID=MESH [NAME=MASK_ID=MESH ...]
+#   egofeed_episode.sh CLIP GPU NAME=MASK_ID=MESH[=ASSET] [NAME=MASK_ID=MESH[=ASSET] ...]
+# ASSET (default NAME) is the simulator asset name; give a new one whenever the mesh changes (the loader refuses to
+# reuse a name with a different mesh).
 # Needs (tools/egofeed_ingest.py + stage 1): DATA/clips/CLIP/frames, DATA/ep/CLIP/{stereo/, masks/<id>, hand_masks/,
 # fused_depth/ (Depth Pro 2 scaled to LiDAR)}. The object listed with REST=1 in the env (default: the last one) is the
 # resting anchor for the joint camera refinement; jump repair runs on every object.
@@ -11,7 +13,7 @@
 # provenance.json (trajectory_source video) in the partition. Stages are skipped when their output exists.
 set -uo pipefail
 CLIP=${1:?clip}; GPU=${2:?gpu}; shift 2
-OBJS=("$@"); [ ${#OBJS[@]} -gt 0 ] || { echo "need NAME=MASK_ID=MESH"; exit 2; }
+OBJS=("$@"); [ ${#OBJS[@]} -gt 0 ] || { echo "need NAME=MASK_ID=MESH[=ASSET]"; exit 2; }
 source ~/v2d/env.sh >/dev/null 2>&1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 B=/usr1/e2s/rborah_v2d; R=${E2S_DATA:?set E2S_DATA}; E=$R/ep/$CLIP; S=$E/stereo; W=~/v2d/ego2sim; T=$W/train/$CLIP
@@ -22,8 +24,8 @@ t0=$SECONDS; lap() { echo "[$CLIP $((SECONDS - t0)) s] $*"; }
 retry() { for t in 1 2 3; do "$@" && return 0; echo "  attempt $t failed; retrying in 60 s"; sleep 60; done; return 1; }
 K=$S/intrinsics_undist.json
 KJ=$($CV -c "import json; k = json.load(open('$K')); print(json.dumps({x: k[x] for x in ('fx', 'fy', 'cx', 'cy')}))")
-names=(); ids=(); meshes=()
-for o in "${OBJS[@]}"; do IFS='=' read -r nm id ms <<< "$o"; names+=("$nm"); ids+=("$id"); meshes+=("$ms"); done
+names=(); ids=(); meshes=(); assets=()
+for o in "${OBJS[@]}"; do IFS='=' read -r nm id ms as <<< "$o"; names+=("$nm"); ids+=("$id"); meshes+=("$ms"); assets+=("${as:-$nm}"); done
 REST=${REST:-${names[-1]}}
 
 # 1. object tracks
@@ -78,19 +80,24 @@ lap "hands: left $(ls $E/hands/objfill/left 2>/dev/null | wc -l), right $(ls $E/
 
 # 4. bundle -> loader -> retarget -> support, one object at a time, then merge into one partition
 excl=$(ls -d $E/masks/* $E/hand_masks/* | tr '\n' ',' | sed 's/,$//')
-objargs=(); for i in "${!names[@]}"; do objargs+=("${names[$i]}=$E/fp_${names[$i]}_rep=${meshes[$i]}"); done
+objargs=(); for i in "${!names[@]}"; do objargs+=("${assets[$i]}=$E/fp_${names[$i]}_rep=${meshes[$i]}"); done
 LEFT_HAND=$(hand_dir left) RIGHT_HAND=$(hand_dir right) RETARGET_ARGS="--smooth_reference --adaptive_offset" REF_FPS=${REF_FPS:-30.0} \
   TRAJ_SOURCE=video DEPTH_SOURCE=lidar+depthpro2 DEVICE=${DEVICE:-cuda:0} GPU=0 \
   bash $REPO/scripts/ego2sim_episode.sh "$CLIP" "$S" "$E/camera_vo.npz" "$excl" "${objargs[@]}" > $E/episode.log 2>&1
-grep -E "Loaded|table top|rror|Traceback" $E/episode.log | cut -c1-220 | tail -6
-specs=(); for nm in "${names[@]}"; do
-  specs+=("${CLIP}_$nm::$(ls $W/processed/sequence_id=${CLIP}_$nm/robot_name=sharpa_wave/*.parquet)::$W/bundles/${CLIP}_$nm/outputs/result")
+rc=$?
+grep -E "Loaded|table top|rror|Traceback|Reusing" $E/episode.log | cut -c1-220 | tail -8
+[ $rc -eq 0 ] || { echo "ego2sim_episode.sh failed (exit $rc): see $E/episode.log"; exit 1; }
+specs=(); for as in "${assets[@]}"; do
+  pq=$(ls $W/processed/sequence_id=${CLIP}_$as/robot_name=sharpa_wave/*.parquet 2>/dev/null | head -1)
+  [ -n "$pq" ] || { echo "no retargeted parquet for ${CLIP}_$as"; exit 1; }
+  specs+=("${CLIP}_$as::$pq::$W/bundles/${CLIP}_$as/outputs/result")
 done
 rm -rf "$T"; mkdir -p "$T/processed" "$T/reconstructed_stage"
 (cd ~/v2d/vtd_pinned/robotic_grounding && $RGPY ~/v2d/tools/merge_sharpa_objects.py "$T/processed" "$CLIP" "$W/reconstructed_stage" \
   "${specs[@]}" 2>&1 | grep -E "merged|support:|rror" | cut -c1-200)
 cp "$W/reconstructed_stage/${CLIP}_sharpa_wave_support.usda" "$T/reconstructed_stage/" 2>/dev/null
 P=$T/processed/sequence_id=$CLIP/robot_name=sharpa_wave
+ls $P/*.parquet > /dev/null 2>&1 || { echo "merge produced no parquet in $P"; exit 1; }
 $CV -c "
 import sys; sys.path.insert(0, '$REPO')
 from e2s import provenance
