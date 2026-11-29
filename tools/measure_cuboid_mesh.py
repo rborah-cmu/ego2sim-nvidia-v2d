@@ -55,10 +55,10 @@ def plane(P, rng, iters=400, thresh=0.006):
     return n, c
 
 
-def measure_clip(root, clip, obj_id, rng, max_frames=20):
+def measure_clip(root, clip, obj_id, rng, max_frames=20, depth_dir="fused_depth"):
     E = Path(root) / "ep" / clip
     K = json.load(open(E / "stereo" / "intrinsics_undist.json"))
-    depth = E / "fused_depth"
+    depth = E / depth_dir
     omask = E / "masks" / str(obj_id)
     n = len(list(omask.glob("*.png")))
     contact = hand_contact(omask, E / "hand_masks", n, px=25)
@@ -126,13 +126,18 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--open-top", action="store_true")
     ap.add_argument("--wall", type=float, default=0.012)
+    ap.add_argument("--depth-dir", default="fused_depth", help="depth folder name under ep/<clip>/")
+    ap.add_argument("--dry-run", action="store_true", help="measure and print only; write no mesh")
     a = ap.parse_args(argv)
     rng = np.random.default_rng(0)
-    per = [r for r in (measure_clip(a.root, c, a.object_id, rng) for c in a.clips.split(",")) if r]
+    per = [r for r in (measure_clip(a.root, c, a.object_id, rng, depth_dir=a.depth_dir) for c in a.clips.split(",")) if r]
     if not per:
         raise SystemExit("no usable frames")
     dims = np.median([r["dims_m"] for r in per], 0)
     rgb = np.median([r["rgb"] for r in per], 0)
+    if a.dry_run:
+        print(f"{a.name} ({a.depth_dir}): {np.round(dims * 100, 1)} cm; " + ", ".join(f"{r['clip']} {np.round(np.array(r['dims_m']) * 100, 1)}" for r in per))
+        return
     m = build(dims, a.open_top, a.wall, rgb)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     m.export(a.out)

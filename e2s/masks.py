@@ -8,6 +8,8 @@ import numpy as np
 def mask_dirs(spec):
     """'DIR[,DIR...]' -> list of dirs; a dir of per-track subdirs (SAM 2 layout) expands to its subdirs."""
     out = []
+    if isinstance(spec, Path):
+        spec = [spec]
     for d in [Path(x) for x in (spec.split(",") if isinstance(spec, str) else spec) if x]:
         subs = [s for s in sorted(d.iterdir()) if s.is_dir()] if d.is_dir() else []
         out += subs if subs else [d]
