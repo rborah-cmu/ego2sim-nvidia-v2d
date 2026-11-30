@@ -120,6 +120,7 @@ def main(argv=None):
         ap.add_argument(f"--{k}", required=True)
     ap.add_argument("--min-rest-frames", type=int, default=8)
     ap.add_argument("--supports", default="", help="comma list of POSE_DIR=MESH of objects this one may rest on")
+    ap.add_argument("--air", type=float, default=0.08, help="a touched still stretch this far above its support is held (m)")
     ap.add_argument("--tol", type=float, default=0.04, help="a support may sit at most this far above the tracked bottom (m)")
     a = ap.parse_args(argv)
     K = json.loads(Path(a.intrinsics).read_text()) if Path(a.intrinsics).is_file() else json.loads(a.intrinsics)
@@ -154,7 +155,7 @@ def main(argv=None):
         hs = support_heights(S0, V, [(mean_pose(Ws[s0:s1]), Vs, Fs) for Ws, Vs, Fs in sup], n, c0, e1, e2)
         cand = hs[hs <= h0 + a.tol]
         base = float(cand.max()) if len(cand) else 0.0
-        if h0 > base + a.tol:      # well above any support: held still in the air, not resting
+        if h0 > base + a.air and contact[s0:s1].mean() > 0.5:   # touched and well above any support: held in the air
             skipped.append([int(s0), int(s1)])
             continue
         S, tilt, h0, up = snap(M, V, n, c0, base=base)
