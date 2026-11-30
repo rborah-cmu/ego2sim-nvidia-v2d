@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # One EgoFeed take (iPhone wide camera + LiDAR) -> a FlashCHORD-ready multi-object floating-Sharpa reference, video only.
-#   egofeed_episode.sh CLIP GPU NAME=MASK_ID=MESH[=ASSET] [NAME=MASK_ID=MESH[=ASSET] ...]
-# ASSET (default NAME) is the simulator asset name; give a new one whenever the mesh changes (the loader refuses to
-# reuse a name with a different mesh).
+#   egofeed_episode.sh CLIP GPU NAME=MASK_ID[=MESH[=ASSET]] [NAME=MASK_ID[=MESH[=ASSET]] ...]
+# MESH omitted or "auto" (the default): the mesh is built from this take alone (tools/depth_fusion.py on the fused
+# depth over the frames where the object sits still, Pi3X camera; no scan, no measured size, no shape prior) into
+# DATA/ep/CLIP/mesh_auto/NAME.obj, with asset name NAME_CLIP. ASSET (default NAME) is the simulator asset name; give a
+# new one whenever the mesh changes (the loader refuses to reuse a name with a different mesh).
 # Needs (tools/egofeed_ingest.py + stage 1): DATA/clips/CLIP/frames, DATA/ep/CLIP/{stereo/, masks/<id>, hand_masks/,
 # fused_depth/ (Depth Pro 2 scaled to LiDAR)}. The object listed with REST=1 in the env (default: the last one) is the
 # resting anchor for the joint camera refinement; jump repair runs on every object.
-# Chain: FoundationPose per object -> Pi3X camera (scaled to the depth) -> joint camera/object pose graph -> fp_repair
+# Chain: Pi3X camera (scaled to the depth) -> video-only meshes -> FoundationPose per object -> joint camera/object
+#   pose graph -> fp_repair
 #   -> settle resting objects on their support (the anchor first, on the table; the others may rest on it)
 #   -> hands (WiLoR + SAM 2 masks + depth) -> clean / object gap fill -> bundle -> loader -> retarget -> merge objects.
 # Env: E2S_DATA (data root), REF_FPS (default 30.0), DEVICE (loader + retarget, default cuda:0), REST (anchor object name).
@@ -19,15 +22,36 @@ source ~/v2d/env.sh >/dev/null 2>&1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 B=/usr1/e2s/rborah_v2d; R=${E2S_DATA:?set E2S_DATA}; E=$R/ep/$CLIP; S=$E/stereo; W=~/v2d/ego2sim; T=$W/train/$CLIP
 RECON=~/v2d/vtd_pinned/reconstruction; HOST=~/v2d/envs/recon_host/.venv/bin/python; CV=~/v2d/envs/v2d_sam2/.venv/bin/python
-RGPY=~/v2d/envs/rg_retarget/.venv/bin/python; HAMER=~/v2d/envs/v2d_hamer/.venv/bin/python; PI3=$B/envs/pi3/bin/python
+RGPY=~/v2d/envs/rg_retarget/.venv/bin/python; FPY=~/v2d/envs/v2d_foundation_pose/.venv/bin/python; HAMER=~/v2d/envs/v2d_hamer/.venv/bin/python; PI3=$B/envs/pi3/bin/python
 export CUDA_VISIBLE_DEVICES=$GPU
 t0=$SECONDS; lap() { echo "[$CLIP $((SECONDS - t0)) s] $*"; }
 retry() { for t in 1 2 3; do "$@" && return 0; echo "  attempt $t failed; retrying in 60 s"; sleep 60; done; return 1; }
 K=$S/intrinsics_undist.json
 KJ=$($CV -c "import json; k = json.load(open('$K')); print(json.dumps({x: k[x] for x in ('fx', 'fy', 'cx', 'cy')}))")
 names=(); ids=(); meshes=(); assets=()
-for o in "${OBJS[@]}"; do IFS='=' read -r nm id ms as <<< "$o"; names+=("$nm"); ids+=("$id"); meshes+=("$ms"); assets+=("${as:-$nm}"); done
+for o in "${OBJS[@]}"; do
+  IFS='=' read -r nm id ms as <<< "$o"; names+=("$nm"); ids+=("$id")
+  if [ -z "$ms" ] || [ "$ms" = auto ]; then meshes+=("$E/mesh_auto/$nm.obj"); assets+=("${as:-${nm}_$CLIP}")
+  else meshes+=("$ms"); assets+=("${as:-$nm}"); fi
+done
 REST=${REST:-${names[-1]}}
+
+# 0. camera: Pi3X scaled to the depth (needs no tracker or mesh)
+if [ ! -f $E/camera_vo_pi3.npz ]; then
+  retry env HF_HOME=$B/hf HF_HUB_OFFLINE=1 $PI3 -W ignore $REPO/tools/pi3_camera.py --frames $R/clips/$CLIP/frames \
+    --out $E/camera_vo_pi3.npz --scale-depth $E/fused_depth \
+    --exclude "$(for id in "${ids[@]}"; do echo -n "$E/masks/$id,"; done)$E/hand_masks" > $E/pi3.log 2>&1 \
+    || { echo "Pi3X failed"; tail -5 $E/pi3.log; exit 1; }
+fi
+lap "camera: Pi3X"
+
+# 0b. meshes from this take alone (depth fusion over the still frames; CPU)
+for i in "${!names[@]}"; do
+  ms=${meshes[$i]}; [ "$ms" = "$E/mesh_auto/${names[$i]}.obj" ] || continue; [ -f "$ms" ] && continue
+  mkdir -p $E/mesh_auto
+  CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=6 $FPY -I $REPO/tools/depth_fusion.py $E ${ids[$i]} "$ms" --camera $E/camera_vo_pi3.npz     --depth-dir $E/fused_depth --still 0.015 --voxel 0 --canonical --footprint --edge-filter 0.01 --carve-dilate 3     --color-frames $R/clips/$CLIP/frames > "$ms.log" 2>&1 || { echo "mesh ${names[$i]} failed"; tail -5 "$ms.log"; exit 1; }
+  echo "  mesh ${names[$i]}: $(grep -E 'extents' "$ms.log" | sed -E 's/.*extents/extents/' | cut -c1-80)"
+done
 
 # 1. object tracks
 for i in "${!names[@]}"; do
@@ -41,14 +65,7 @@ run_video_to_poses('$S/cam_a_undist.mp4', '$E/fused_depth', '$E/masks/${ids[$i]}
 done
 lap "FoundationPose: $(for nm in "${names[@]}"; do echo -n "$nm $(ls $E/fp_$nm/*.json | wc -l) "; done)"
 
-# 2. camera: Pi3X scaled to the depth, then the joint pose graph with the resting anchor object
-if [ ! -f $E/camera_vo_pi3.npz ]; then
-  sleep 20   # a fresh CUDA context right after FoundationPose has failed intermittently on riddle
-  retry env HF_HOME=$B/hf HF_HUB_OFFLINE=1 $PI3 -W ignore $REPO/tools/pi3_camera.py --frames $R/clips/$CLIP/frames \
-    --out $E/camera_vo_pi3.npz --scale-depth $E/fused_depth \
-    --exclude "$(for id in "${ids[@]}"; do echo -n "$E/masks/$id,"; done)$E/hand_masks" > $E/pi3.log 2>&1 \
-    || { echo "Pi3X failed"; tail -5 $E/pi3.log; exit 1; }
-fi
+# 2. camera: joint pose graph with the resting anchor object
 for i in "${!names[@]}"; do [ "${names[$i]}" = "$REST" ] && rid=${ids[$i]}; done
 [ -f $E/camera_vo.npz ] || CUDA_VISIBLE_DEVICES= $CV -W ignore $REPO/tools/camera_pose_graph.py --vo $E/camera_vo_pi3.npz \
   --poses $E/fp_$REST --mesh "$(for i in "${!names[@]}"; do [ "${names[$i]}" = "$REST" ] && echo "${meshes[$i]}"; done)" \

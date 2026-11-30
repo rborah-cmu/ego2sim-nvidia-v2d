@@ -104,6 +104,26 @@ def still_mask(positions, fps, speed=0.012, window_s=0.2):
     return np.convolve(v, np.ones(k) / k, mode="same") < speed
 
 
+def turning_still(W, win=5, max_deg=6.0):
+    """(n,) bool: the world pose W (n,4,4; NaN = untracked) turns less than max_deg between frames i-win and i+win.
+    Rotation, not translation: a camera path's local jitter moves a resting object by centimetres but barely turns it,
+    while handling an object turns it (cube-box: resting 2-5 deg, pushed or carried 8-50 deg over +-5 frames)."""
+    n = len(W)
+    out = np.zeros(n, bool)
+    if n <= 2 * win:
+        return out
+    ok = ~np.isnan(W[:, 0, 0])
+    Wf = np.nan_to_num(W)
+    ang = rotation_angle_deg(Wf[: n - 2 * win, :3, :3], Wf[2 * win:, :3, :3])
+    out[win: n - win] = (ang < max_deg) & ok[: n - 2 * win] & ok[2 * win:] & ok[win: n - win]
+    return out
+
+
+def resting(contact, W, win=5, max_deg=6.0):
+    """Frames where an object rests: no hand on it, or a hand touches it but it does not turn (a hand leaning on it)."""
+    return ~np.asarray(contact, bool) | turning_still(W, win, max_deg)
+
+
 def runs(mask, min_len=1):
     """[(start, stop)] of consecutive True runs of at least min_len."""
     out, i, m = [], 0, np.asarray(mask, bool)

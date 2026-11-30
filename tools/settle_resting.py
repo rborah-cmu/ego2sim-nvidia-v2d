@@ -3,7 +3,8 @@
 A resting object lies on the table in a stable pose. Small objects tracked from far away come out sunk into the table
 and tilted (cube-box block: bottom 3-5 cm below the table, ~1.5-3.5 cm low). Per object:
   1. world poses = camera path x tracker poses; table plane = RANSAC on the depth of the first frames, in the world.
-  2. resting stretches = runs of frames where no hand touches the object (hand vs object masks).
+  2. resting stretches = runs of frames where no hand touches the object (hand vs object masks), or a hand touches
+     it but it does not turn (a hand leaning on it); a still stretch well above every support is held in the air.
   3. each stretch's mean pose is snapped: the mesh axis closest to the table normal is turned onto it (yaw kept), then
      the pose is moved along the normal so the lowest vertex touches its support: the highest upward-facing surface
      (the table, or a --supports object's top or inside floor) no more than --tol above the tracked bottom, under the
@@ -24,7 +25,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation as Rot, Slerp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from e2s.geometry import load_pose_dir, mean_pose, pose_to_dict, runs  # noqa: E402
+from e2s.geometry import load_pose_dir, mean_pose, pose_to_dict, resting, runs  # noqa: E402
 from e2s.masks import hand_contact, mask_dirs, union  # noqa: E402
 
 
@@ -140,14 +141,22 @@ def main(argv=None):
         Vs, Fs = load_mesh(sm)
         sup.append((c2w @ np.nan_to_num(load_pose_dir(sd, N)), Vs, Fs))
     contact = hand_contact(a.object_masks, a.hand_masks, N, px=15)
-    stretches = runs(~contact & ok, a.min_rest_frames)
-    corr, info = [], []
+    # a hand leaning on it does not end a rest, as long as it neither turns nor rises (a grasp that lifts it does)
+    hc = np.where(ok, (W[:, :3, 3] - c0) @ n, np.nan)
+    w = 5
+    flat = np.zeros(N, bool)
+    flat[w:N - w] = np.abs(hc[2 * w:] - hc[:N - 2 * w]) < 0.01
+    stretches = runs((~contact | (resting(contact, c2w @ T) & flat)) & ok, a.min_rest_frames)
+    corr, info, skipped = [], [], []
     for s0, s1 in stretches:
         M = mean_pose(W[s0:s1][ok[s0:s1]])
         S0, tilt, h0, _ = snap(M, V, n, c0)                 # first pass: flat on the table, to get the footprint
         hs = support_heights(S0, V, [(mean_pose(Ws[s0:s1]), Vs, Fs) for Ws, Vs, Fs in sup], n, c0, e1, e2)
         cand = hs[hs <= h0 + a.tol]
         base = float(cand.max()) if len(cand) else 0.0
+        if h0 > base + a.tol:      # well above any support: held still in the air, not resting
+            skipped.append([int(s0), int(s1)])
+            continue
         S, tilt, h0, up = snap(M, V, n, c0, base=base)
         corr.append((s0, s1, np.linalg.inv(M) @ S, S))     # correction in the object's own frame: W' = W D
         info.append({"frames": [int(s0), int(s1)], "tilt_fixed_deg": round(tilt, 1), "bottom_was_cm": round(h0 * 100, 1),
@@ -179,11 +188,11 @@ def main(argv=None):
     for i in np.nonzero(ok)[0]:
         json.dump(pose_to_dict(np.linalg.inv(c2w[i]) @ Wn[i]), open(out / f"{i:06d}.json", "w"), indent=1)
     hmin = np.array([(((Wn[i, :3, :3] @ V.T).T + Wn[i, :3, 3] - c0) @ n).min() for i in np.nonzero(ok)[0]])
-    rec = {"table": {"normal": n.tolist(), "point": c0.tolist(), "inliers": inl}, "stretches": info,
+    rec = {"table": {"normal": n.tolist(), "point": c0.tolist(), "inliers": inl}, "stretches": info, "held_in_air": skipped,
            "lowest_vertex_cm": {"min": float(hmin.min() * 100), "p5": float(np.percentile(hmin, 5) * 100), "median": float(np.median(hmin) * 100)},
            "trajectory_source": "video", "source": str(a.poses)}
     json.dump(rec, open(out / "settle.json", "w"), indent=1)
-    print(f"{out}: {len(stretches)} resting stretches {info}; lowest vertex after: min {hmin.min() * 100:.1f} cm, "
+    print(f"{out}: {len(info)} resting stretches {info} (held in air, skipped: {skipped}); lowest vertex after: min {hmin.min() * 100:.1f} cm, "
           f"p5 {np.percentile(hmin, 5) * 100:.1f}, median {np.median(hmin) * 100:.1f}")
 
 

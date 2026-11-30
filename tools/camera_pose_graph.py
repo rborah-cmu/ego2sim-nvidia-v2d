@@ -31,7 +31,7 @@ from scipy.sparse import lil_matrix
 from scipy.spatial.transform import Rotation as Rot
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from e2s.geometry import load_pose_dir, mean_pose, runs  # noqa: E402
+from e2s.geometry import load_pose_dir, mean_pose, resting, runs  # noqa: E402
 from e2s.masks import hand_contact, mask_dirs, union  # noqa: E402
 
 SIGMA = {"scale_prior_log": 0.3, "scale_smooth_log": 0.05, "odo_rot_deg": 0.15, "odo_trans_m": 0.002, "lost_factor": 20.0, "table_normal_deg": 1.5, "table_height_m": 0.01,
@@ -235,7 +235,8 @@ def main(argv=None):
     centres = np.einsum("nij,j->ni", Tcm[:, :3, :3], centre) + Tcm[:, :3, 3]
 
     contact = hand_contact(a.object_masks, a.hand_masks, N)
-    stretches = [] if a.no_rest else runs(~contact & ~np.isnan(Tcm[:, 0, 0]), a.min_rest_frames)
+    rest = resting(contact, c2w0 @ Tcm)          # a hand leaning on a resting object does not end its rest
+    stretches = [] if a.no_rest else runs(rest & ~np.isnan(Tcm[:, 0, 0]), a.min_rest_frames)
     planes = [None] * N
     if not a.no_table:
         excl = mask_dirs([a.object_masks]) + mask_dirs(a.hand_masks)
