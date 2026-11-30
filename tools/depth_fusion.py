@@ -165,6 +165,24 @@ def main():
             P = np.stack([(u - cx) * zz / fx, (v - cy) * zz / fy, zz, np.ones_like(zz)], 1)
             ring.append((P @ np.linalg.inv(cam_T_grid[i]).T)[:, :3][:: max(1, len(P) // 2000)])
         ring = np.vstack(ring)
+        if len(ring) < 200:   # the ring lies on another object (resting on or in it): fit the support without excluding it
+            hand_dc = [d for d in dc_dirs if d.parent.name == "hand_masks"]
+            ring = []
+            for i in frames[:: max(1, len(frames) // 30)]:
+                z = read_depth(D, i)
+                m = read_mask(E / "masks" / a.mask_id / f"{i:06d}.png", z.shape)
+                hd = np.zeros(z.shape, bool)
+                for d in hand_dc:
+                    hd |= read_mask(d / f"{i:06d}.png", z.shape)
+                mm = m.astype(np.uint8)
+                rr = (cv2.dilate(mm, np.ones((61, 61), np.uint8)) > 0) & ~(cv2.dilate(mm, np.ones((15, 15), np.uint8)) > 0)
+                rr &= ~(cv2.dilate(hd.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0) & (z > 0)
+                v, u = np.nonzero(rr)
+                zz = z[v, u]
+                P = np.stack([(u - cx) * zz / fx, (v - cy) * zz / fy, zz, np.ones_like(zz)], 1)
+                ring.append((P @ np.linalg.inv(cam_T_grid[i]).T)[:, :3][:: max(1, len(P) // 2000)])
+            ring = np.vstack(ring)
+            print(f"support ring: other objects included ({len(ring)} points)")
         rng = np.random.default_rng(0)
         best = (0, None)
         for _ in range(500):
