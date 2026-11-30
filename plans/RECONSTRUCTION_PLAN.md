@@ -231,6 +231,11 @@ The original AgentSTAR worked from monocular video with estimated depth. We have
   multi-view stereo, with sensor depth as supervision where available), merge the two halves by registering the
   object, scale from metric depth, make watertight, simplify. Output in a fixed canonical frame with a symmetry
   file (P2.4). This uses video only, so it is allowed in the final pipeline.
+  *Status 2026-11-30 (EgoFeed cube-box takes):* `tools/depth_fusion.py --camera --still --voxel 0 --canonical
+  --footprint` builds each object's mesh from one take (LiDAR x Depth Pro 2 depth, Pi3X camera, no tracker needed
+  first) and `scripts/egofeed_episode.sh` uses it by default. Closed box 21.9 x 21.9 x 14.9 cm vs 21 x 21 x 14.5; marker
+  block matches its silhouette. Fails on the open box in 2 of 5 takes (too few still views; the still run chosen at the
+  end of a take): needs the still-run choice to prefer the start, and P2.2 for unseen sides.
 - **P2.2 A generative prior for the unseen sides (new).** Before any agent work, generate a complete mesh from a
   few masked views of the object with a multi-view image-to-3D model conditioned on mask, camera and depth. The
   reference design is NVIDIA's GATOR (Wu et al., arXiv:2610.11215): it reconstructs complete, scene-aligned objects
