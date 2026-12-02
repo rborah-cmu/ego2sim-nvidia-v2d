@@ -24,3 +24,19 @@ def test_untracked_frames_are_not_still():
     W = poses(np.zeros(30))
     W[10:15] = np.nan
     assert not turning_still(W)[10:20].any() and turning_still(W)[25 - 5]
+
+
+def test_low_poly_lid_supports_a_small_object():
+    import importlib.util, pathlib
+    spec = importlib.util.spec_from_file_location("settle_resting", pathlib.Path(__file__).parents[1] / "tools" / "settle_resting.py")
+    sr = importlib.util.module_from_spec(spec); spec.loader.exec_module(sr)
+    n, c0, e1, e2 = np.array([0.0, 0, 1]), np.zeros(3), np.array([1.0, 0, 0]), np.array([0.0, 1, 0])
+    # a 22 cm box lid at 13.6 cm made of two triangles: no face centre lies under a 5 cm block near the lid's middle
+    Vs = np.array([[-0.11, -0.11, 0.136], [0.11, -0.11, 0.136], [0.11, 0.11, 0.136], [-0.11, 0.11, 0.136]])
+    Fs = np.array([[0, 1, 2], [0, 2, 3]])
+    cube = np.array([[x, y, z] for x in (-0.025, 0.025) for y in (-0.025, 0.025) for z in (0.0, 0.05)])
+    hs = sr.support_heights(np.eye(4), cube, [(np.eye(4), Vs, Fs)], n, c0, e1, e2)
+    assert np.isclose(hs.max(), 0.136)
+    # off the lid: only the table
+    M = np.eye(4); M[:3, 3] = [0.3, 0.0, 0.0]
+    assert sr.support_heights(M, cube, [(np.eye(4), Vs, Fs)], n, c0, e1, e2).max() == 0.0

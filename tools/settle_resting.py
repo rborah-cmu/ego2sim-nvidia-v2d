@@ -93,6 +93,21 @@ def support_heights(M_obj, V_obj, supports, n, c0, e1, e2):
         cuv = np.c_[(cen - c0) @ e1, (cen - c0) @ e2]
         inside = up & (cuv >= lo).all(1) & (cuv <= hi).all(1)
         hs += list(((cen[inside] - c0) @ n))
+        # A low-poly support (a lid made of two big triangles) has no face centre under a small object, so also take
+        # the support's height at points of the object's footprint that fall inside an upward face.
+        pts = np.array([[(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2], lo, hi, [lo[0], hi[1]], [hi[0], lo[1]]])
+        A, Bv, Cv = (np.c_[(p[up] - c0) @ e1, (p[up] - c0) @ e2] for p in (a, b, c))
+        hA, hB, hC = ((p[up] - c0) @ n for p in (a, b, c))
+        d0, d1 = Bv - A, Cv - A
+        den = d0[:, 0] * d1[:, 1] - d0[:, 1] * d1[:, 0]
+        good = np.abs(den) > 1e-12
+        for q in pts:
+            r = q - A
+            with np.errstate(divide="ignore", invalid="ignore"):
+                u = (r[:, 0] * d1[:, 1] - r[:, 1] * d1[:, 0]) / den
+                v = (d0[:, 0] * r[:, 1] - d0[:, 1] * r[:, 0]) / den
+            hit = good & (u >= 0) & (v >= 0) & (u + v <= 1)
+            hs += list(hA[hit] + u[hit] * (hB[hit] - hA[hit]) + v[hit] * (hC[hit] - hA[hit]))
     return np.array(hs)
 
 
